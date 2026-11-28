@@ -1,11 +1,15 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 
-type SessionPayload = {
+export type SessionScope = "vpn" | "admin";
+
+export type SessionPayload = {
   deviceId: string;
   email: string;
   exp: number;
   iat: number;
-  scope: "vpn";
+  inviteCode?: string;
+  name?: string;
+  scope: SessionScope;
 };
 
 function base64UrlEncode(value: string): string {
@@ -32,7 +36,11 @@ export function createSessionToken(payload: SessionPayload, secret: string): str
   return `${body}.${signature}`;
 }
 
-export function verifySessionToken(token: string, secret: string): SessionPayload | null {
+export function verifySessionToken(
+  token: string,
+  secret: string,
+  expectedScope: SessionScope = "vpn"
+): SessionPayload | null {
   const [body, signature] = token.split(".");
   if (!body || !signature) {
     return null;
@@ -46,7 +54,7 @@ export function verifySessionToken(token: string, secret: string): SessionPayloa
 
   try {
     const payload = JSON.parse(base64UrlDecode(body)) as SessionPayload;
-    if (payload.scope !== "vpn") {
+    if (payload.scope !== expectedScope) {
       return null;
     }
     if (payload.exp < Date.now()) {
@@ -67,4 +75,3 @@ export function verifyGatewayRequestSignature(secret: string, parts: string[], s
   const actual = Buffer.from(signature, "utf8");
   return expected.length === actual.length && timingSafeEqual(expected, actual);
 }
-
