@@ -253,6 +253,24 @@ function listBlacklist(): SiteBlacklistEntry[] {
   return [...gatewaySettings.blacklist].sort((a, b) => a.kind.localeCompare(b.kind) || a.value.localeCompare(b.value));
 }
 
+/** The block list in the form VPN servers enforce. */
+function getBlockPolicy(): { domains: string[]; ips: string[] } {
+  const entries = listBlacklist();
+  return {
+    domains: entries.filter((entry) => entry.kind === "domain").map((entry) => entry.value),
+    ips: entries.filter((entry) => entry.kind === "ip").map((entry) => entry.value),
+  };
+}
+
+/** Sends a changed block list without waiting for the next server report. */
+function publishBlockPolicy(): void {
+  for (const server of vpnServersById.values()) {
+    if (server.socket) {
+      publishServerState(server.socket, server);
+    }
+  }
+}
+
 function getAdminNodeSummary(): AdminNodeSummary {
   const servers = listServers();
   return {
@@ -1321,12 +1339,13 @@ function getServerById(serverId: string | undefined): VpnServerRecord | undefine
   return vpnServersById.get(serverId);
 }
 
-async function publishServerState(socket: WebSocket, server: VpnServerRecord): Promise<void> {
+/** Answers a server report. Every answer carries the current block list. */
+function publishServerState(socket: WebSocket, server: VpnServerRecord): void {
   if (socket.readyState !== WebSocket.OPEN) {
     return;
   }
 
-  socket.send(JSON.stringify({ ok: true, server: toPublicServerStatus(server) }));
+  socket.send(JSON.stringify({ ok: true, server: toPublicServerStatus(server), policy: getBlockPolicy() }));
 }
 
 function renderMessagePage(title: string, message: string): string {
@@ -1802,6 +1821,7 @@ function renderAdminPage(): string {
 	        <h2>사이트 블랙리스트</h2>
 	        <div class="notice" id="blacklist-status"></div>
 	      </div>
+	      <p>VPN 서버가 차단합니다. 도메인은 하위 도메인까지 차단되며, HTTP 접속에는 404를 보내고 HTTPS 접속은 끊습니다.</p>
 	      <form id="blacklist-form" class="compact-form">
 	        <label>도메인 또는 IP
 	          <input name="target" type="text" autocomplete="off" placeholder="example.com or 203.0.113.10" required>
@@ -3103,6 +3123,7 @@ app.post<{ Body: { domain?: string; target?: string; note?: string } }>("/admin/
 
   gatewaySettings.blacklist.push(entry);
   await savePersistedState();
+  publishBlockPolicy();
 
   return { ok: true, entry, blacklist: listBlacklist() };
 });
@@ -3127,6 +3148,7 @@ app.delete<{ Body: { domain?: string; target?: string } }>("/admin/api/blacklist
   }
 
   await savePersistedState();
+  publishBlockPolicy();
   return { ok: true, blacklist: listBlacklist() };
 });
 
@@ -3150,6 +3172,7 @@ app.delete<{ Params: { target: string } }>("/admin/api/blacklist/:target", async
   }
 
   await savePersistedState();
+  publishBlockPolicy();
   return { ok: true, blacklist: listBlacklist() };
 });
 
@@ -3275,22 +3298,6 @@ app.get("/session", async (request, reply) => {
   };
 });
 
-app.get("/policy", async (request, reply) => {
-  const authResult = authenticateRequest(request);
-  if (!authResult.ok) {
-    reply.code(401);
-    return { ok: false, message: authResult.message };
-  }
-
-  return {
-    ok: true,
-    blacklist: {
-      domains: listBlacklist().filter((entry) => entry.kind === "domain").map((entry) => entry.value),
-      ips: listBlacklist().filter((entry) => entry.kind === "ip").map((entry) => entry.value),
-    },
-  };
-});
-
 app.get("/servers", async (request, reply): Promise<{ servers: ServerStatus[] } | { ok: false; message: string }> => {
   const authResult = authenticateRequest(request);
   if (!authResult.ok) {
@@ -3396,7 +3403,7 @@ app.register(async (websocketApp) => {
     vpnServersById.set(server.id, nextServer);
     app.log.info({ serverId: server.id, serverName: server.name }, "vpn info websocket connected");
 
-    void publishServerState(socket, nextServer);
+    publishServerState(socket, nextServer);
 
     socket.on("message", (message: RawData) => {
       const payload = readInfoPayload(rawDataToString(message));
@@ -3410,7 +3417,7 @@ app.register(async (websocketApp) => {
       }
 
       const updated = mergeServerInfo(current, payload);
-      void publishServerState(socket, updated);
+      publishServerState(socket, updated);
       void reconcilePeers(server.id, payload.peers).catch((error) => {
         app.log.warn({ serverId: server.id, error }, "peer reconciliation failed");
       });

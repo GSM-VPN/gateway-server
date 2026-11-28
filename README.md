@@ -68,6 +68,13 @@ Only servers that speak the `gsm-tunnel` protocol (the `vpn-server` command of t
 - A node keeps the same server ID across gateway restarts.
 - Every node report is compared with the leases. A peer without a lease is removed and a lease the node lost is registered again, after the difference lasted five seconds.
 
+## Site blocking
+
+The block list on `/admin` is enforced by the VPN servers, not by clients. The gateway sends it to every node over `/vpn/info`, immediately after a change and with each answer to a node report.
+
+- A domain also covers its subdomains. Plain HTTP requests receive `404 Not Found`. HTTPS connections are reset: a page cannot be returned over TLS without a certificate the client trusts.
+- IP and CIDR entries apply to IPv4.
+
 ## Run
 
 ```bash
