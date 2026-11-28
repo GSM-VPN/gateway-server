@@ -19,6 +19,7 @@ type GatewayConfig = {
   userSessionTtlHours: number;
   defaultInviteExpiresHours: number;
   clientAllowedIps: string[];
+  clientDns: string[];
   clientProtocolScheme: string;
 };
 
@@ -79,6 +80,9 @@ function readCsv(value: string | undefined): string[] {
 const httpPort = Number(process.env.HTTP_PORT ?? 8080);
 const publicBaseUrl = (process.env.PUBLIC_BASE_URL ?? `http://localhost:${httpPort}`).replace(/\/+$/g, "");
 const configuredClientAllowedIps = readCsv(process.env.CLIENT_ALLOWED_IPS);
+const clientAllowedIps = configuredClientAllowedIps.length > 0 ? configuredClientAllowedIps : ["10.80.0.0/16"];
+// A tunnel that carries all traffic needs a resolver that is reachable through it.
+const isFullTunnel = clientAllowedIps.some((route) => route === "0.0.0.0/0" || route === "0.0.0.0/1");
 
 export const config: GatewayConfig = {
   httpPort,
@@ -99,6 +103,9 @@ export const config: GatewayConfig = {
   adminSessionTtlHours: Number(process.env.ADMIN_SESSION_TTL_HOURS ?? 24),
   userSessionTtlHours: Number(process.env.USER_SESSION_TTL_HOURS ?? 24 * 30),
   defaultInviteExpiresHours: Number(process.env.INVITE_DEFAULT_EXPIRES_HOURS ?? 168),
-  clientAllowedIps: configuredClientAllowedIps.length > 0 ? configuredClientAllowedIps : ["10.10.0.0/24"],
+  clientAllowedIps,
+  clientDns: process.env.CLIENT_DNS === undefined
+    ? (isFullTunnel ? ["1.1.1.1"] : [])
+    : readCsv(process.env.CLIENT_DNS),
   clientProtocolScheme: process.env.CLIENT_PROTOCOL_SCHEME ?? "gsm-vpn",
 };

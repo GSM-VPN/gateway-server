@@ -12,6 +12,8 @@ export type ServerStatus = {
   loadPercent: number;
   online: boolean;
   publicKey: string;
+  /** Tunnel protocol the node reports. Empty until its first report. */
+  protocol: string;
   lastSeenAt: string | null;
 };
 
@@ -33,12 +35,11 @@ export type VpnServerInfoUpdate = {
   loadPercent?: number;
   online?: boolean;
   publicKey?: string;
+  protocol?: string;
   peers?: Array<{
     publicKey: string;
+    deviceId: string;
     allowedIps: string[];
-    lastHandshakeAt: string | null;
-    rxBytes: number;
-    txBytes: number;
   }>;
 };
 
@@ -47,6 +48,9 @@ export type VpnServerRegisterResponse =
   | { ok: false; message: string };
 
 export type ConnectResponse = {
+  protocol: string;
+  dns: string[];
+  mtu: number;
   serverId: string;
   endpoint: string;
   publicKey: string;
@@ -89,6 +93,8 @@ export type GatewayAuthContext = {
   email: string;
   deviceId: string;
   inviteCode?: string;
+  /** Unix seconds at which the session ends. */
+  expiresAt: number;
 };
 
 export type InviteRecord = {

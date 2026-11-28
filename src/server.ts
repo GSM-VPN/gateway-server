@@ -4,10 +4,18 @@ import type { FastifyReply, FastifyRequest } from "fastify";
 import type { IncomingHttpHeaders } from "node:http";
 import { isIP } from "node:net";
 import { randomBytes, randomUUID } from "node:crypto";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import WebSocket, { type RawData } from "ws";
 import { config } from "./config.js";
+import {
+  allocateAddress,
+  createKeyedQueue,
+  isTunnelAddress,
+  Reconciler,
+  stableServerId,
+  type ClientLease,
+} from "./leases.js";
 import {
   createGatewayRequestSignature,
   createSessionToken,
@@ -33,14 +41,6 @@ import type {
   VpnServerRegisterRequest,
   VpnServerRegisterResponse,
 } from "./types.js";
-
-type ClientLease = {
-  clientAddress: string;
-  email?: string;
-  inviteCode?: string;
-  peerPublicKey: string;
-  serverId: string;
-};
 
 type VpnServerRecord = ServerStatus & {
   nodeSettingsKey: string;
@@ -129,7 +129,6 @@ type AppLoginTicket = {
 const app = Fastify({ logger: true });
 
 const clientLeases = new Map<string, ClientLease>();
-const persistedLeases = new Map<string, ClientLease>();
 const invitesByCode = new Map<string, InviteRecord>();
 const usersByDeviceId = new Map<string, UserAccount>();
 const appLoginTicketsByCode = new Map<string, AppLoginTicket>();
@@ -141,6 +140,14 @@ const gatewaySettings: GatewaySettings = {
   nodes: {},
 };
 const stateFilePath = path.resolve(config.stateFilePath);
+/** Serializes every change to one device's connection. */
+const withDevice = createKeyedQueue();
+/** Serializes writes of the state file. */
+const withStateFile = createKeyedQueue();
+const reconciler = new Reconciler();
+const TUNNEL_PROTOCOL = "gsm-tunnel";
+const TUNNEL_MTU = 1360;
+const PEER_REQUEST_TIMEOUT_MS = 8_000;
 const adminSessionCookieName = "gateway_admin_session";
 const adminOAuthStateCookieName = "gateway_admin_oauth_state";
 const userOAuthStateCookieName = "gateway_user_oauth_state";
@@ -199,7 +206,7 @@ function readNodeEnabled(nodeSettingsKey: string, fallback: boolean): boolean {
 }
 
 function isUsableServer(server: ServerStatus): boolean {
-  return server.enabled && server.online && Boolean(server.publicKey);
+  return server.enabled && server.online && Boolean(server.publicKey) && server.protocol === TUNNEL_PROTOCOL;
 }
 
 function toPublicServerStatus(server: VpnServerRecord): ServerStatus {
@@ -217,6 +224,7 @@ function toPublicServerStatus(server: VpnServerRecord): ServerStatus {
     loadPercent: server.loadPercent,
     online: server.online,
     publicKey: server.publicKey,
+    protocol: server.protocol,
     lastSeenAt: server.lastSeenAt,
   };
 }
@@ -255,22 +263,6 @@ function getAdminNodeSummary(): AdminNodeSummary {
     totalCount: servers.length,
     selectedServerId: selectBestServer(servers)?.id ?? null,
   };
-}
-
-function allocateClientAddress(): string {
-  const usedAddresses = new Set([
-    ...Array.from(clientLeases.values()).map((lease) => lease.clientAddress),
-    ...Array.from(persistedLeases.values()).map((lease) => lease.clientAddress),
-  ]);
-
-  for (let host = 2; host < 255; host += 1) {
-    const address = `10.10.0.${host}/32`;
-    if (!usedAddresses.has(address)) {
-      return address;
-    }
-  }
-
-  throw new Error("No available client addresses");
 }
 
 function createInviteCode(): string {
@@ -357,7 +349,7 @@ function normalizeUserRecord(deviceId: string, user: UserAccount): UserAccount |
 }
 
 function toPublicUserAccount(user: UserAccount): PublicUserAccount {
-  const lease = clientLeases.get(user.deviceId) ?? persistedLeases.get(user.deviceId);
+  const lease = clientLeases.get(user.deviceId);
   return {
     ...user,
     connected: Boolean(lease),
@@ -368,7 +360,7 @@ function toPublicUserAccount(user: UserAccount): PublicUserAccount {
 
 function getUserPreview(user: UserAccount): AdminUserPreview {
   const publicUser = toPublicUserAccount(user);
-  const lease = clientLeases.get(user.deviceId) ?? persistedLeases.get(user.deviceId) ?? null;
+  const lease = clientLeases.get(user.deviceId) ?? null;
   const server = lease ? vpnServersById.get(lease.serverId) : undefined;
   const invite = user.inviteCode ? invitesByCode.get(user.inviteCode) : undefined;
 
@@ -684,8 +676,9 @@ async function loadPersistedState(): Promise<void> {
     }
 
     for (const [deviceId, lease] of Object.entries(parsed.leases ?? {})) {
-      if (lease?.clientAddress && lease?.peerPublicKey && lease?.serverId) {
-        persistedLeases.set(deviceId, lease);
+      // Leases of the former WireGuard network cannot be restored.
+      if (lease?.clientAddress && isTunnelAddress(lease.clientAddress) && lease.peerPublicKey && lease.serverId) {
+        clientLeases.set(deviceId, { ...lease, pending: false, expiresAt: Number(lease.expiresAt) || 0 });
       }
     }
 
@@ -710,28 +703,34 @@ async function loadPersistedState(): Promise<void> {
         usersByDeviceId.set(normalized.deviceId, normalized);
       }
     }
-  } catch {
-    // No saved state file yet is fine.
+  } catch (error) {
+    // Starting empty over an unreadable file would overwrite users and invites.
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      throw error;
+    }
   }
 }
 
 async function savePersistedState(): Promise<void> {
-  await mkdir(path.dirname(stateFilePath), { recursive: true });
-  const payload = Object.fromEntries(clientLeases);
-  await writeFile(
-    stateFilePath,
-    JSON.stringify(
-      {
-        leases: { ...Object.fromEntries(persistedLeases), ...payload },
-        invites: Object.fromEntries(invitesByCode),
-        users: Object.fromEntries(usersByDeviceId),
-        settings: getGatewaySettings(),
-      },
-      null,
-      2
-    ),
-    "utf8"
-  );
+  await withStateFile("state", async () => {
+    await mkdir(path.dirname(stateFilePath), { recursive: true });
+    const temporaryPath = `${stateFilePath}.tmp`;
+    await writeFile(
+      temporaryPath,
+      JSON.stringify(
+        {
+          leases: Object.fromEntries(clientLeases),
+          invites: Object.fromEntries(invitesByCode),
+          users: Object.fromEntries(usersByDeviceId),
+          settings: getGatewaySettings(),
+        },
+        null,
+        2
+      ),
+      "utf8"
+    );
+    await rename(temporaryPath, stateFilePath);
+  });
 }
 
 function readHeader(headers: IncomingHttpHeaders, name: string): string | undefined {
@@ -903,8 +902,8 @@ function upsertVpnServer(request: VpnServerRegisterRequest, wsKey: string): VpnS
       .map((server) => server.name)
   );
   const name = normalizeName(request.name?.trim() || existing?.name || "VPN Server", existingNames);
-  const id = existing?.id ?? randomUUID();
   const nodeSettingsKey = buildNodeSettingsKey({ ip, internalUdpPort, externalUdpPort, httpPort, externalHttpPort });
+  const id = existing?.id ?? stableServerId(nodeSettingsKey);
   const baseRecord: VpnServerRecord = {
     id,
     nodeSettingsKey,
@@ -922,6 +921,7 @@ function upsertVpnServer(request: VpnServerRegisterRequest, wsKey: string): VpnS
     loadPercent: existing?.loadPercent ?? 0,
     online: existing?.online ?? false,
     publicKey: existing?.publicKey ?? "",
+    protocol: existing?.protocol ?? "",
     lastSeenAt: existing?.lastSeenAt ?? null,
   };
 
@@ -977,6 +977,7 @@ function mergeServerInfo(server: VpnServerRecord, update: VpnServerInfoPayload):
     loadPercent: typeof update.loadPercent === "number" ? update.loadPercent : server.loadPercent,
     online: typeof update.online === "boolean" ? update.online : true,
     publicKey: typeof update.publicKey === "string" ? update.publicKey : server.publicKey,
+    protocol: typeof update.protocol === "string" ? update.protocol : server.protocol,
     lastSeenAt: new Date().toISOString(),
   };
 
@@ -1016,15 +1017,19 @@ function rawDataToString(message: RawData): string {
 async function registerPeerOnServer(
   server: ServerStatus,
   deviceId: string,
-  peerPublicKey: string,
-  clientAddress: string
+  lease: ClientLease
 ): Promise<RegisterPeerResult> {
   const timestamp = Date.now().toString();
+  const allowedIps = [lease.clientAddress];
+  const userId = lease.email || deviceId;
   const gatewaySignature = createGatewayRequestSignature(config.gatewaySharedSecret, [
     timestamp,
     server.id,
-    peerPublicKey,
+    lease.peerPublicKey,
     deviceId,
+    allowedIps.join(","),
+    userId,
+    String(lease.expiresAt),
   ]);
 
   const response = await fetch(`${server.managementUrl}/peers/register`, {
@@ -1037,11 +1042,14 @@ async function registerPeerOnServer(
       "x-gateway-server-id": server.id,
     },
     body: JSON.stringify({
-      publicKey: peerPublicKey,
-      allowedIps: [clientAddress],
+      publicKey: lease.peerPublicKey,
+      allowedIps,
       serverId: server.id,
       deviceId,
+      userId,
+      expiresAt: lease.expiresAt,
     }),
+    signal: AbortSignal.timeout(PEER_REQUEST_TIMEOUT_MS),
   });
 
   if (response.ok) {
@@ -1069,6 +1077,10 @@ async function registerPeerOnServer(
   };
 }
 
+/**
+ * Asks the node to drop a peer. A failure is only logged: the peer no longer
+ * has a lease, so reconciliation removes it when the node reports it again.
+ */
 async function removePeerFromServer(server: ServerStatus, deviceId: string, peerPublicKey: string): Promise<void> {
   const timestamp = Date.now().toString();
   const gatewaySignature = createGatewayRequestSignature(config.gatewaySharedSecret, [
@@ -1078,60 +1090,92 @@ async function removePeerFromServer(server: ServerStatus, deviceId: string, peer
     deviceId,
   ]);
 
-  await fetch(`${server.managementUrl}/peers/${encodeURIComponent(peerPublicKey)}`, {
-    method: "DELETE",
-    headers: {
-      "x-gateway-timestamp": timestamp,
-      "x-gateway-signature": gatewaySignature,
-      "x-gateway-device-id": deviceId,
-      "x-gateway-server-id": server.id,
-    },
-  });
-}
-
-async function cleanupLeasesForInvite(inviteCode: string): Promise<number> {
-  const leases = new Map<string, ClientLease>([
-    ...persistedLeases,
-    ...clientLeases,
-  ]);
-  let removedCount = 0;
-
-  for (const [deviceId, lease] of leases) {
-    if (lease.inviteCode !== inviteCode) {
-      continue;
+  try {
+    const response = await fetch(`${server.managementUrl}/peers/${encodeURIComponent(peerPublicKey)}`, {
+      method: "DELETE",
+      headers: {
+        "x-gateway-timestamp": timestamp,
+        "x-gateway-signature": gatewaySignature,
+        "x-gateway-device-id": deviceId,
+        "x-gateway-server-id": server.id,
+      },
+      signal: AbortSignal.timeout(PEER_REQUEST_TIMEOUT_MS),
+    });
+    if (!response.ok) {
+      app.log.warn({ deviceId, serverId: server.id, statusCode: response.status }, "vpn server refused peer removal");
     }
-
-    const server = vpnServersById.get(lease.serverId);
-    if (server) {
-      try {
-        await removePeerFromServer(server, deviceId, lease.peerPublicKey);
-      } catch (error) {
-        app.log.warn({ deviceId, serverId: lease.serverId, error }, "failed to remove peer for revoked invite");
-      }
-    }
-
-    clientLeases.delete(deviceId);
-    persistedLeases.delete(deviceId);
-    removedCount += 1;
+  } catch (error) {
+    app.log.warn({ deviceId, serverId: server.id, error }, "failed to contact vpn server for peer removal");
   }
-
-  return removedCount;
 }
 
-async function cleanupLeaseForDevice(deviceId: string): Promise<boolean> {
-  const lease = clientLeases.get(deviceId) ?? persistedLeases.get(deviceId);
+/** Ends a device's lease. The caller must hold the device queue. */
+async function releaseLease(deviceId: string): Promise<boolean> {
+  const lease = clientLeases.get(deviceId);
   if (!lease) {
     return false;
   }
 
+  clientLeases.delete(deviceId);
+  await savePersistedState();
   const server = vpnServersById.get(lease.serverId);
   if (server) {
     await removePeerFromServer(server, deviceId, lease.peerPublicKey);
   }
-
-  clientLeases.delete(deviceId);
-  persistedLeases.delete(deviceId);
   return true;
+}
+
+async function cleanupLeaseForDevice(deviceId: string): Promise<boolean> {
+  return withDevice(deviceId, () => releaseLease(deviceId));
+}
+
+async function cleanupLeasesForInvite(inviteCode: string): Promise<number> {
+  const deviceIds = [...clientLeases]
+    .filter(([, lease]) => lease.inviteCode === inviteCode)
+    .map(([deviceId]) => deviceId);
+  const removed = await Promise.all(deviceIds.map(cleanupLeaseForDevice));
+  return removed.filter(Boolean).length;
+}
+
+async function reconcilePeers(serverId: string, reported: VpnServerInfoUpdate["peers"]): Promise<void> {
+  const server = vpnServersById.get(serverId);
+  if (!server || !server.online || server.protocol !== TUNNEL_PROTOCOL || !Array.isArray(reported)) {
+    return;
+  }
+
+  for (const [deviceId, lease] of clientLeases) {
+    if (!lease.pending && lease.expiresAt * 1000 <= Date.now()) {
+      await cleanupLeaseForDevice(deviceId);
+    }
+  }
+
+  const plan = reconciler.plan(serverId, reported, clientLeases);
+  for (const peer of plan.orphans) {
+    await withDevice(peer.deviceId, async () => {
+      const lease = clientLeases.get(peer.deviceId);
+      if (lease?.serverId !== serverId || lease.peerPublicKey !== peer.publicKey) {
+        app.log.info({ deviceId: peer.deviceId, serverId }, "removing peer without a lease");
+        await removePeerFromServer(server, peer.deviceId, peer.publicKey);
+      }
+    });
+  }
+  for (const deviceId of plan.missing) {
+    await withDevice(deviceId, async () => {
+      const lease = clientLeases.get(deviceId);
+      if (lease?.serverId !== serverId) {
+        return;
+      }
+      app.log.info({ deviceId, serverId }, "restoring peer on vpn server");
+      try {
+        const result = await registerPeerOnServer(server, deviceId, lease);
+        if (!result.ok) {
+          app.log.warn({ deviceId, serverId, message: result.message }, "failed to restore peer");
+        }
+      } catch (error) {
+        app.log.warn({ deviceId, serverId, error }, "failed to restore peer");
+      }
+    });
+  }
 }
 
 function authenticateRequest(
@@ -1179,6 +1223,7 @@ function authenticateRequest(
       email: user.email,
       deviceId: user.deviceId,
       inviteCode: user.inviteCode,
+      expiresAt: Math.floor(payload.exp / 1000),
     },
   };
 }
@@ -1406,7 +1451,7 @@ function renderHomePage(): string {
   <main>
     <section class="hero">
       <div>
-        <p class="eyebrow">초대 기반 WireGuard VPN 게이트웨이</p>
+        <p class="eyebrow">초대 기반 GSM VPN 게이트웨이</p>
         <h1>GSM VPN Gateway</h1>
         <p class="lead">관리자가 발급한 초대코드를 Discord 계정에 저장하고, 이후에는 브라우저 로그인과 앱 열기만으로 Windows 클라이언트에 안전한 VPN 세션을 전달합니다.</p>
         <div class="actions">
@@ -1422,7 +1467,7 @@ function renderHomePage(): string {
           <div class="connector"></div>
           <div class="node"><div class="icon">3</div><div><strong>Windows 클라이언트</strong><span>브라우저가 앱 열기로 클라이언트에 로그인 세션을 전달합니다.</span></div></div>
           <div class="connector"></div>
-          <div class="node"><div class="icon">4</div><div><strong>VPN 노드 연결</strong><span>게이트웨이가 온라인 WireGuard 서버에 피어를 등록합니다.</span></div></div>
+          <div class="node"><div class="icon">4</div><div><strong>VPN 노드 연결</strong><span>게이트웨이가 온라인 VPN 서버에 피어를 등록합니다.</span></div></div>
         </div>
       </div>
     </section>
@@ -3217,7 +3262,7 @@ app.get("/session", async (request, reply) => {
   }
 
   const auth = authResult.auth;
-  const lease = clientLeases.get(auth.deviceId) ?? persistedLeases.get(auth.deviceId);
+  const lease = clientLeases.get(auth.deviceId);
 
   return {
     ok: true,
@@ -3366,6 +3411,9 @@ app.register(async (websocketApp) => {
 
       const updated = mergeServerInfo(current, payload);
       void publishServerState(socket, updated);
+      void reconcilePeers(server.id, payload.peers).catch((error) => {
+        app.log.warn({ serverId: server.id, error }, "peer reconciliation failed");
+      });
     });
 
     socket.on("close", () => {
@@ -3400,94 +3448,79 @@ app.post<{ Body: ConnectRequestBody }>("/connect", async (request, reply) => {
   }
 
   const body = request.body ?? {};
-  const servers = listServers();
-  const selected: ServerStatus | undefined = body.serverId
-    ? servers.find((server) => server.id === body.serverId && isUsableServer(server))
-    : selectBestServer(servers);
-
-  request.log.info(
-    {
-      deviceId: auth.deviceId,
-      requestedServerId: body.serverId ?? null,
-      selectedServerId: selected?.id ?? null,
-      servers: servers.map((server) => ({
-        id: server.id,
-        name: server.name,
-        enabled: server.enabled,
-        online: server.online,
-        publicKeyPresent: Boolean(server.publicKey),
-        managementUrl: server.managementUrl,
-        endpoint: server.endpoint,
-      })),
-    },
-    "connect server selection"
-  );
-
-  if (!selected) {
-    reply.code(503);
-    return {
-      ok: false,
-      code: "NO_USABLE_SERVER",
-      message: "No usable VPN servers were available",
-    };
-  }
-
-  const clientPublicKey = body.clientPublicKey?.trim();
-  if (!clientPublicKey) {
+  const clientPublicKey = body.clientPublicKey?.trim() ?? "";
+  if (Buffer.from(clientPublicKey, "base64").length !== 32) {
     reply.code(400);
     return {
       ok: false,
-      message: "clientPublicKey is required",
+      message: "clientPublicKey must be a 32-byte base64 key",
     };
   }
 
-  if (!selected.publicKey) {
-    request.log.warn(
+  return withDevice(auth.deviceId, async () => {
+    const servers = listServers();
+    const selected: ServerStatus | undefined = body.serverId
+      ? servers.find((server) => server.id === body.serverId && isUsableServer(server))
+      : selectBestServer(servers);
+
+    request.log.info(
       {
         deviceId: auth.deviceId,
-        serverId: selected.id,
-        serverName: selected.name,
-        managementUrl: selected.managementUrl,
-        online: selected.online,
-        enabled: selected.enabled,
+        requestedServerId: body.serverId ?? null,
+        selectedServerId: selected?.id ?? null,
       },
-      "selected vpn server has no public key"
+      "connect server selection"
     );
-    reply.code(502);
-    return {
-      ok: false,
-      code: "VPN_SERVER_PUBLIC_KEY_MISSING",
-      message: "selected VPN server has no public key yet",
-    };
-  }
 
-  const existingLease = clientLeases.get(auth.deviceId);
-  const persistedLease = persistedLeases.get(auth.deviceId);
-  const clientAddress = existingLease?.clientAddress ?? persistedLease?.clientAddress ?? allocateClientAddress();
-
-  const leaseToCleanup = existingLease ?? persistedLease;
-  if (leaseToCleanup) {
-    const previousServer = vpnServersById.get(leaseToCleanup.serverId);
-    if (previousServer) {
-      try {
-        await removePeerFromServer(previousServer, auth.deviceId, leaseToCleanup.peerPublicKey);
-      } catch {
-        // If cleanup fails, continue so the new registration can still succeed.
-      }
+    if (!selected) {
+      reply.code(503);
+      return {
+        ok: false,
+        code: "NO_USABLE_SERVER",
+        message: "No usable VPN servers were available",
+      };
     }
-    clientLeases.delete(auth.deviceId);
-    persistedLeases.delete(auth.deviceId);
-  }
 
-  try {
-    const registration = await registerPeerOnServer(selected, auth.deviceId, clientPublicKey, clientAddress);
+    const previousAddress = clientLeases.get(auth.deviceId)?.clientAddress;
+    await releaseLease(auth.deviceId);
+
+    // The pending lease reserves the address while the node is contacted.
+    const lease: ClientLease = {
+      clientAddress: previousAddress ?? allocateAddress(clientLeases.values()),
+      email: auth.email,
+      inviteCode: auth.inviteCode,
+      peerPublicKey: clientPublicKey,
+      serverId: selected.id,
+      expiresAt: auth.expiresAt,
+      pending: true,
+    };
+    clientLeases.set(auth.deviceId, lease);
+
+    const failure = { id: selected.id, name: selected.name };
+    let registration: RegisterPeerResult;
+    try {
+      registration = await registerPeerOnServer(selected, auth.deviceId, lease);
+    } catch (error) {
+      clientLeases.delete(auth.deviceId);
+      request.log.warn(
+        { deviceId: auth.deviceId, serverId: selected.id, error },
+        "failed to contact vpn server during peer registration"
+      );
+      reply.code(502);
+      return {
+        ok: false,
+        code: "VPN_SERVER_CONTACT_FAILED",
+        message: `failed to contact VPN server ${selected.name}`,
+        server: failure,
+      };
+    }
+
     if (!registration.ok) {
+      clientLeases.delete(auth.deviceId);
       request.log.warn(
         {
           deviceId: auth.deviceId,
           serverId: selected.id,
-          serverName: selected.name,
-          managementUrl: selected.managementUrl,
           statusCode: registration.statusCode,
           vpnResponse: registration.responseBody,
         },
@@ -3498,115 +3531,64 @@ app.post<{ Body: ConnectRequestBody }>("/connect", async (request, reply) => {
         ok: false,
         code: "VPN_PEER_REGISTRATION_REJECTED",
         message: `failed to register peer on VPN server: ${registration.message}`,
-        server: {
-          id: selected.id,
-          name: selected.name,
-          managementUrl: selected.managementUrl,
-        },
+        server: failure,
       };
     }
-  } catch (error) {
-    request.log.warn(
-      {
-        deviceId: auth.deviceId,
-        serverId: selected.id,
-        serverName: selected.name,
-        managementUrl: selected.managementUrl,
-        error:
-          error instanceof Error
-            ? {
-                name: error.name,
-                message: error.message,
-                cause: error.cause,
-              }
-            : String(error),
-      },
-      "failed to contact vpn server during peer registration"
-    );
-    reply.code(502);
-    return {
-      ok: false,
-      code: "VPN_SERVER_CONTACT_FAILED",
-      message: `failed to contact VPN server at ${selected.managementUrl}`,
-      server: {
-        id: selected.id,
-        name: selected.name,
-        managementUrl: selected.managementUrl,
-      },
+
+    clientLeases.set(auth.deviceId, { ...lease, pending: false });
+    await savePersistedState();
+
+    const allowedIps = config.clientAllowedIps.filter((route) => !route.includes(":"));
+    const response: ConnectResponse = {
+      protocol: TUNNEL_PROTOCOL,
+      serverId: selected.id,
+      endpoint: selected.endpoint,
+      publicKey: selected.publicKey,
+      allowedIps,
+      clientPublicKey,
+      clientAddress: lease.clientAddress,
+      dns: config.clientDns,
+      mtu: TUNNEL_MTU,
     };
-  }
 
-  clientLeases.set(auth.deviceId, {
-    clientAddress,
-    email: auth.email,
-    inviteCode: auth.inviteCode,
-    peerPublicKey: clientPublicKey,
-    serverId: selected.id,
+    const result: SelectServerResult = {
+      selectedServer: selected,
+      connection: response,
+    };
+
+    return {
+      ok: true,
+      userId: body.userId ?? auth.email,
+      ...result,
+    };
   });
-  await savePersistedState();
-
-  const response: ConnectResponse = {
-    serverId: selected.id,
-    endpoint: selected.endpoint,
-    publicKey: selected.publicKey,
-    allowedIps: config.clientAllowedIps,
-    clientPublicKey,
-    clientAddress,
-  };
-
-  const result: SelectServerResult = {
-    selectedServer: selected,
-    connection: response,
-  };
-
-  return {
-    ok: true,
-    userId: body.userId ?? auth.email,
-    ...result,
-  };
 });
 
 app.post<{ Body: { detail?: string; reason?: string; serverId?: string } }>(
   "/disconnect",
   async (request, reply): Promise<{ ok: true; message: string } | { ok: false; message: string }> => {
-  const auth = await requireAuth(request, { validateInvite: false });
-  if (!auth) {
-    reply.code(401);
-    return { ok: false, message: "unauthorized" };
-  }
-
-  const body = request.body ?? {};
-  const lease = clientLeases.get(auth.deviceId);
-  request.log.info(
-    {
-      deviceId: auth.deviceId,
-      requestedServerId: body.serverId ?? null,
-      reason: body.reason ?? "unspecified",
-      detail: body.detail ? String(body.detail).slice(0, 500) : undefined,
-      leasePresent: Boolean(lease),
-      leaseServerId: lease?.serverId ?? null,
-    },
-    "disconnect requested"
-  );
-
-  if (lease) {
-    const server = vpnServersById.get(lease.serverId);
-    if (server) {
-      try {
-        await removePeerFromServer(server, auth.deviceId, lease.peerPublicKey);
-      } catch {
-        // Disconnect should still complete even if peer cleanup fails.
-      }
+    const auth = await requireAuth(request, { validateInvite: false });
+    if (!auth) {
+      reply.code(401);
+      return { ok: false, message: "unauthorized" };
     }
-    clientLeases.delete(auth.deviceId);
-    persistedLeases.delete(auth.deviceId);
-    await savePersistedState();
-  }
 
-  return {
-    ok: true,
-    message: "Disconnected",
-  };
+    const body = request.body ?? {};
+    request.log.info(
+      {
+        deviceId: auth.deviceId,
+        requestedServerId: body.serverId ?? null,
+        reason: body.reason ?? "unspecified",
+        detail: body.detail ? String(body.detail).slice(0, 500) : undefined,
+      },
+      "disconnect requested"
+    );
+    await cleanupLeaseForDevice(auth.deviceId);
+
+    return {
+      ok: true,
+      message: "Disconnected",
+    };
   }
 );
 

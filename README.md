@@ -27,7 +27,8 @@ Handles invite-based login, Discord-protected admin invite issuing, VPN server r
 - `CLIENT_PROTOCOL_SCHEME`
 - `INVITE_LINK_BASE_URL` if invite links should point somewhere other than `/invite/:code`
 - `GATEWAY_STATE_FILE` if you want a custom state path
-- `CLIENT_ALLOWED_IPS` controls the routes installed on Windows clients. The default `10.10.0.0/24` keeps normal internet traffic outside the VPN. Use `0.0.0.0/0,::/0` only after VPN server NAT/routing is confirmed.
+- `CLIENT_ALLOWED_IPS` controls the IPv4 routes installed on Windows clients. The default `10.80.0.0/16` keeps normal internet traffic outside the VPN. Use `0.0.0.0/1,128.0.0.0/1` only after VPN server NAT/routing is confirmed.
+- `CLIENT_DNS` lists resolvers for clients. It defaults to `1.1.1.1` when all traffic is routed through the VPN.
 
 ### User login page
 
@@ -58,16 +59,26 @@ The direct `POST /login` email/invite API is disabled. VPN sessions are issued o
 
 `INVITE_CODE` is still supported as an optional legacy fallback, but new deployments should issue links from `/admin` instead of using a shared static code.
 
+## VPN servers
+
+Only servers that speak the `gsm-tunnel` protocol (the `vpn-server` command of the `tunnel` repository) are selectable. WireGuard servers and clients built for them do not work with this version; deploy the gateway, VPN servers, and Windows client together.
+
+- Client addresses come from `10.80.0.0/16`. Leases of the former `10.10.0.0/24` network are dropped at startup. Users, invites, and settings are kept.
+- A peer registration is signed over the timestamp, server ID, public key, device ID, allowed IPs, user ID, and expiry.
+- A node keeps the same server ID across gateway restarts.
+- Every node report is compared with the leases. A peer without a lease is removed and a lease the node lost is registered again, after the difference lasted five seconds.
+
 ## Run
 
 ```bash
 npm run dev
 ```
 
-## Build
+## Build and test
 
 ```bash
 npm run build
+npm test
 ```
 
 ## Notes
